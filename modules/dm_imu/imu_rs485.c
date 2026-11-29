@@ -15,12 +15,15 @@
 #include <string.h>
 
 #include "comp_utils.h"
+#include "comp_def.h"
 
 #define IMU485_CRC8_POLY (0x1Du)
 #define IMU485_CRC8_INIT (0xFFu)
 #define IMU485_CRC8_XOROUT (0xFFu)
 #define IMU485_SANITY_LIMIT (1.0e4f)
 #define IMU485_RX_RING_MASK (IMU485_RX_RING_SIZE - 1u)
+#define IMU485_RS485_DE_GPIO GPIOB
+#define IMU485_RS485_DE_PIN GPIO_PIN_3
 
 _Static_assert((IMU485_RX_RING_SIZE & (IMU485_RX_RING_SIZE - 1u)) == 0u,
                "IMU485_RX_RING_SIZE must be a power of two");
@@ -39,6 +42,11 @@ static uint32_t imu_last_rx_error_count_ = 0u;
 static IMU485_t *instance_ = NULL;
 
 dm_imu_t_t imu_485;
+
+static void IMU485_TxCompleteCallback(void)
+{
+  HAL_GPIO_WritePin(IMU485_RS485_DE_GPIO, IMU485_RS485_DE_PIN, GPIO_PIN_RESET);
+}
 
 /* ------------------------------------------------------------------------- */
 /* 内部基础工具                                                               */
@@ -364,8 +372,13 @@ static err_t imu485_write_raw(IMU485_t *self, const uint8_t *buf, size_t len)
   if ((self == NULL) || (buf == NULL) || (len == 0u)) {
     return PTR_NULL;
   }
+  HAL_GPIO_WritePin(IMU485_RS485_DE_GPIO, IMU485_RS485_DE_PIN, GPIO_PIN_SET);
   err_t rc = STM32UARTFrameTx_Write(&self->uart_tx_, buf, len);
   if (rc != OK) {
+      if (!self->uart_tx_.tx_busy_) {
+      HAL_GPIO_WritePin(IMU485_RS485_DE_GPIO, IMU485_RS485_DE_PIN,
+                        GPIO_PIN_RESET);
+    }
     self->stats.tx_err++;
     self->last_error_ = rc;
   }
@@ -741,6 +754,7 @@ err_t imu_485_init_with_cfg(IMU485_t *self, UART_HandleTypeDef *uart_handle,
   }
 
   memset(self, 0, sizeof(*self));
+   HAL_GPIO_WritePin(IMU485_RS485_DE_GPIO, IMU485_RS485_DE_PIN, GPIO_PIN_RESET);
   if (cfg != NULL) {
     self->cfg = *cfg;
   } else {
@@ -762,7 +776,11 @@ err_t imu_485_init_with_cfg(IMU485_t *self, UART_HandleTypeDef *uart_handle,
         &self->uart_tx_, uart_handle,
         (BSP_UART_RawData_t){dma_tx_buffer_0_, sizeof(dma_tx_buffer_0_)},
         (BSP_UART_RawData_t){dma_tx_buffer_1_, sizeof(dma_tx_buffer_1_)}, NULL);
-  }
+   if (rc == OK) {
+      STM32UARTFrameTx_SetTxCompleteCallback(&self->uart_tx_,
+                                             IMU485_TxCompleteCallback);
+    }
+      }
 
   self->init_error_ = rc;
   self->last_error_ = rc;
