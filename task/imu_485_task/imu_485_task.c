@@ -1,7 +1,6 @@
 #include "imu_485_task.h"
 #include "bsp_log.h"
 
-#include "FreeRTOS.h"
 #include "comp_utils.h"
 #include "imu_rs485.h"
 #include "task.h"
