@@ -72,14 +72,26 @@ void read_all_motor_data(STM32CAN_t *hcan, motor_t *motor);
 void receive_motor_data(motor_t *motor, const uint8_t *data);
 
 /**
- * @brief 把本模块的 CAN 接收回调订阅到指定 BSP CAN 设备。
- * @param can 已初始化的 BSP CAN 设备。
+ * @brief 把本模块的 CAN1 接收回调订阅到指定 BSP CAN 设备。
+ * @param can 已初始化的 BSP CAN1 设备。
  * @return OK 表示订阅成功；can 为 NULL 时返回 PTR_NULL；其他错误码由
  *         STM32CAN_SubscribeRx() 透传。
  *
- * 订阅后仅接收 11 bit 标准数据帧，并把反馈 ID 0x20～0x25 路由到对应电机对象。
+ * 订阅后仅接收 11 bit 标准数据帧，并把 CAN1 电机反馈 ID（0x20 及 0x22～0x25）
+ * 路由到对应电机对象。
  */
 err_t dm_motor_attach_can(STM32CAN_t *can);
+
+/**
+ * @brief 把本模块的 CAN2 接收回调订阅到指定 BSP CAN 设备。
+ * @param can 已初始化的 BSP CAN2 设备。
+ * @return OK 表示订阅成功；can 为 NULL 时返回 PTR_NULL；其他错误码由
+ *         STM32CAN_SubscribeRx() 透传。
+ *
+ * 订阅后仅接收 11 bit 标准数据帧，并把大 yaw 电机反馈 ID（motor[Motor2].mst_id）
+ * 路由到 Motor2 对象。
+ */
+err_t dm_motor_attach_can2(STM32CAN_t *can);
 
 // CAN 接收回调的函数类型由 bsp_can.h 统一声明，本头文件只公开订阅入口。
 

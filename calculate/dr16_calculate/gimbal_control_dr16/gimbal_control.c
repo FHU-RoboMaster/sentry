@@ -1,129 +1,143 @@
 /**
  * @file gimbal_control.c
- * @brief 云台控制实现 (DR16 遥控器)
+ * @brief DR16 云台控制实现（电机注册与使能底座已下沉至 app/gimbal/gimbal_motor）
  */
 #include "gimbal_control.h"
 #include "bsp_log.h"
 
+#include <math.h>
 #include <stdbool.h>
 
-#include "bsp_can.h"
-#include "can.h"
 #include "comp_utils.h"
-#include "dj_motor_ctrl.h"
 #include "dr16.h"
 #include "pid_incremental.h"
 
 /* DR16 task owns the decoded command and updates it periodically. */
-extern DR16_t* dr16;
+extern DR16_t *dr16;
 
-/* 云台电机总线与实例 */
-static dj_motor_bus_t gimbal_bus;
-static dj_motor_t gimbal_motors[2];
-static err_t gimbal_bus_init_result;
-static err_t gimbal_init_result[2];
-/* 速度环 PID 实例 */
-static PIDInstance_jie pid_speed[2];
-static PIDInstance_jie pid_location[2];
-static pid_device_t gimbal_pid_devices[2];
-/* 云台状态与目标速度 */
-// static gimbal_control_state_t gimbal_control_state_;
+/* 速度环与位置环 PID 实例（保留原有增量式参数，待后续重构控制使用） */
+static PIDInstance_jie pid_speed;
+static PIDInstance_jie pid_location;
+static pid_device_t gimbal_pid_device;
+
+/* 云台状态与控制目标 */
+static gimbal_control_state_t gimbal_control_state_;
+
+static void gimbal_pid_init_single(PIDInstance_jie *pid, float kp, float ki,
+                                   float kd, float max_out, float output_rc) {
+  ASSERT(pid != NULL);
+  ASSERT(isfinite(kp) && isfinite(ki) && isfinite(kd));
+  ASSERT(max_out > 0.0f);
+  PID_Init_Params_jie(
+      pid, kp, ki, kd, 0.0002f, max_out, 3000.0f, 0.0f,
+      PID_INC_INTEGRAL_LIMIT | PID_INC_DERIVATIVE_ON_MEASUREMENT |
+          PID_INC_OUTPUT_FILTER | PID_INC_DERIVATIVE_FILTER);
+  pid->Output_LPF_RC = output_rc;
+}
+
+void gimbal_speed_pid_init(void) {
+  gimbal_pid_init_single(&pid_speed, 240.0f, 0.0f, 0.0f, 12000.0f, 0.02f);
+  gimbal_pid_init_single(&pid_location, 120.0f, 0.0f, 0.0f, 12000.0f, 0.02f);
+
+  dj_motor_t *small_yaw = gimbal_motor_get_small_yaw();
+  if (small_yaw != NULL) {
+    const err_t result = pid_device_init(
+        &gimbal_pid_device, small_yaw, PID_DEVICE_INCREMENTAL, &pid_speed,
+        &pid_location);
+    if (result != OK) {
+      LOG_FATAL("云台计算", "CAN1 PID绑定失败 axis=小yaw motor=%u err=%d",
+                (unsigned)small_yaw->device_id, (int)result);
+      VERIFY(result == OK);
+    }
+  }
+}
+
+pid_device_t *gimbal_get_pid_device(uint8_t motor_index) {
+  return (motor_index == (uint8_t)GIMBAL_MOTOR_SMALL_YAW) &&
+                 (gimbal_pid_device.motor != NULL)
+             ? &gimbal_pid_device
+             : NULL;
+}
+
+static void gimbal_stop(void) {
+  gimbal_control_state_.command.small_yaw = 0.0f;
+  gimbal_control_state_.command.pitch = 0.0f;
+  gimbal_control_state_.command.big_yaw = 0.0f;
+  gimbal_control_state_.enabled = 0U;
+
+  gimbal_motor_stop_all();
+}
+
+#ifdef GIMBAL_ENABLE_SWITCH
+static void gimbal_control(void) {
+  gimbal_control_state_.enabled = 1U;
+
+  /* 当前仅统一使能零力矩，后续重构 DR16 正常控制逻辑直接填在此处。 */
+  gimbal_motor_enable_zero_torque();
+}
 
 /**
- * @brief 初始化云台 CAN 总线与两个 GM6020 电机
- * @return OK 或错误码
+ * @brief 小陀螺模式云台入口（预留）
+ *
+ * 左拨杆 DOWN 时：当前保持安全失能，后续重构小陀螺云台锁定/控制直接在此填入。
  */
-err_t gimbal_control_init(void) {
-  LOG_DEBUG("云台计算", "开始初始化云台 CAN 总线和电机");
-  /* 获取 CAN1 的 BSP 对象（假设 CAN1 用于云台） */
-  ASSERT(CAN1 != NULL);
-  BSP_CAN_t can_id = BSP_CAN_get_id(CAN1);
-  ASSERT(can_id != BSP_CAN_ID_ERROR);
-  if (can_id == BSP_CAN_ID_ERROR) {
-    LOG_ERROR("云台计算", "未找到 CAN1 对象");
-    return NOT_FOUND;
-  }
-
-  STM32CAN_t* can1 = STM32CAN_GetInstance(can_id);
-  ASSERT(can1 != NULL);
-  if (can1 == NULL) {
-    LOG_ERROR("云台计算", "CAN1 控制块为空");
-    return PTR_NULL;
-  }
-
-  /* 初始化云台总线 */
-  gimbal_bus_init_result = dj_motor_bus_init(&gimbal_bus, can1);
-  if (gimbal_bus_init_result != OK) {
-    LOG_ERROR("云台计算", "云台 CAN 总线初始化失败，错误码=%d",
-              (int)gimbal_bus_init_result);
-    VERIFY(gimbal_bus_init_result == OK);
-    return gimbal_bus_init_result;
-  }
-
-  /* 初始化两个 GM6020 云台电机（控制组 0x1FF）
-   * 实车电机编号与轮位的对应关系：
-   *   偏航电机 YAW = 1 号电机
-   *   俯仰电机 PITCH = 2 号电机
-   * reversed 参数根据实际机械安装方向设置 */
-  gimbal_init_result[0] =
-      dj_motor_init(&gimbal_motors[0], &gimbal_bus, DJ_MOTOR_GM6020, 1,
-                    false); /* 偏航YAW电机 = 1 号 */
-  if (gimbal_init_result[0] != OK) {
-    LOG_ERROR("云台计算", "偏航电机初始化失败，错误码=%d",
-              (int)gimbal_init_result[0]);
-    VERIFY(gimbal_init_result[0] == OK);
-    return gimbal_init_result[0];
-  }
-
-  gimbal_init_result[1] =
-      dj_motor_init(&gimbal_motors[1], &gimbal_bus, DJ_MOTOR_GM6020, 2,
-                    false); /* 俯仰PITCH电机 = 2 号 */
-  if (gimbal_init_result[1] != OK) {
-    LOG_ERROR("云台计算", "俯仰电机初始化失败，错误码=%d",
-              (int)gimbal_init_result[1]);
-    VERIFY(gimbal_init_result[1] == OK);
-    return gimbal_init_result[1];
-  }
-
-  LOG_DEBUG("云台计算", "云台 CAN 和两个电机初始化完成");
-  return OK;
+static void gimbal_small_gyro_control(void) {
+  gimbal_stop();
 }
-void gimbal_speed_pid_init(void) {
-  // 初始化偏航电机速度 PID 参数
-  PID_Init_Params_jie(
-      &pid_speed[0], 12.0f, 0.0f, 0.0f, 0.0002f, 12000.0f, 3000.0f, 0.0f,
-      PID_INC_INTEGRAL_LIMIT | PID_INC_DERIVATIVE_ON_MEASUREMENT |
-          PID_INC_OUTPUT_FILTER | PID_INC_DERIVATIVE_FILTER);
-  PID_Init_Params_jie(
-      &pid_location[0], 12.0f, 0.0f, 0.0f, 0.0002f, 12000.0f, 3000.0f, 0.0f,
-      PID_INC_INTEGRAL_LIMIT | PID_INC_DERIVATIVE_ON_MEASUREMENT |
-          PID_INC_OUTPUT_FILTER | PID_INC_DERIVATIVE_FILTER);
-  // 初始化俯仰电机速度 PID 参数
-  PID_Init_Params_jie(
-      &pid_speed[1], 8.0f, 0.0f, 0.0f, 0.0002f, 12000.0f, 3000.0f, 0.0f,
-      PID_INC_INTEGRAL_LIMIT | PID_INC_DERIVATIVE_ON_MEASUREMENT |
-          PID_INC_OUTPUT_FILTER | PID_INC_DERIVATIVE_FILTER);
-  PID_Init_Params_jie(
-      &pid_location[1], 12.0f, 0.0f, 0.0f, 0.0002f, 12000.0f, 3000.0f, 0.0f,
-      PID_INC_INTEGRAL_LIMIT | PID_INC_DERIVATIVE_ON_MEASUREMENT |
-          PID_INC_OUTPUT_FILTER | PID_INC_DERIVATIVE_FILTER);
-
-  for (uint8_t i = 0; i < 2; ++i) {
-    VERIFY(pid_device_init(&gimbal_pid_devices[i], &gimbal_motors[i],
-                           PID_DEVICE_INCREMENTAL, &pid_speed[i],
-                           &pid_location[i]) == OK);
-  }
-  LOG_DEBUG("云台计算", "云台速度环和位置环 PID 初始化完成");
-}
-
-pid_device_t* gimbal_get_pid_device(uint8_t motor_index) {
-  return motor_index < 2 ? &gimbal_pid_devices[motor_index] : NULL;
-}
+#endif /* GIMBAL_ENABLE_SWITCH */
 
 void Gimbal_Mode(void) {
-  static bool warning_logged = false;
-  if (!warning_logged) {
-    LOG_WARN("云台计算", "云台模式控制尚未实现");
-    warning_logged = true;
+  static uint8_t last_mode = 0xFFU;
+  uint8_t mode = 0U;
+
+#ifndef GIMBAL_ENABLE_SWITCH
+  mode = 5U;
+  if (mode != last_mode) {
+    LOG_INFO("云台计算", "云台使能开关已关闭，保持停止模式");
+    last_mode = mode;
   }
+  gimbal_stop();
+  return;
+#else
+  /* 接收机掉线：DR16 手动模式下云台必须停止并失能 */
+  if ((dr16 == NULL) || !dr16->online_) {
+    mode = 0U;
+    if (mode != last_mode) {
+      LOG_WARN("云台计算", "遥控器%s，云台进入停止模式",
+               dr16 == NULL ? "对象为空" : "离线");
+      last_mode = mode;
+    }
+    gimbal_stop();
+    return;
+  }
+
+  if (dr16->dr16_cmd.sw_l == CMD_SW_MID) {
+    mode = 1U;
+    if (mode != last_mode) {
+      LOG_INFO("云台计算", "进入正常云台使能模式");
+      last_mode = mode;
+    }
+    gimbal_control();
+  } else if (dr16->dr16_cmd.sw_l == CMD_SW_DOWN) {
+    mode = 2U;
+    if (mode != last_mode) {
+      LOG_INFO("云台计算", "左拨杆处于 DOWN，云台进入停止模式");
+      last_mode = mode;
+    }
+    gimbal_small_gyro_control();
+  } else {
+    mode = dr16->dr16_cmd.sw_l == CMD_SW_UP ? 3U : 4U;
+    if (mode != last_mode) {
+      if (dr16->dr16_cmd.sw_l == CMD_SW_UP) {
+        LOG_INFO("云台计算", "左拨杆处于 UP，云台进入停止模式");
+      } else {
+        LOG_WARN("云台计算", "左拨杆档位非法 sw_l=%u，云台停止",
+                 (unsigned)dr16->dr16_cmd.sw_l);
+      }
+      last_mode = mode;
+    }
+    /* UP 或异常状态：安全停止并失能 */
+    gimbal_stop();
+  }
+#endif /* GIMBAL_ENABLE_SWITCH */
 }

@@ -6,6 +6,8 @@
 #include "imu_can.h"
 #include "imu_can_task.h"
 #include "main.h"
+#include "gimbal_motor.h"
+#include "dm_motor_ctrl.h"
 #include "shoot_control.h"
 
 /* CAN1 过滤器：接收所有帧，CAN1 占用 Filter Bank 0-13。 */
@@ -34,7 +36,7 @@ static const CAN_FilterTypeDef can2_filter = {
     .FilterBank = 14,
     .SlaveStartFilterBank = 14};
 
-/* CAN2：4 台底盘 M3508 与 DM IMU；CAN1：3 台发射机构电机。 */
+/* CAN2：4 台底盘 M3508、DM IMU 与大 yaw DM 电机；CAN1：发射机构、小 yaw 与 pitch。 */
 static STM32CAN_t can2_instance;
 static STM32CAN_t can1_instance;
 /* IMU 对象由本模块持有，任务通过 getter 函数访问。 */
@@ -81,6 +83,20 @@ err_t CAN_RegisterAllDevices(void) {
   }
   /* CAN1：发射机构总线回调 + 2 台 M3508 + 1 台 M2006。 */
   status = shoot_control_init();
+  if (status != OK) {
+    return status;
+  }
+  dm_motor_init();
+  status = dm_motor_attach_can(&can1_instance);
+  if (status != OK) {
+    return status;
+  }
+  status = dm_motor_attach_can2(&can2_instance);
+  if (status != OK) {
+    return status;
+  }
+  status = gimbal_motor_init(shoot_get_motor_bus(), &can1_instance,
+                             &can2_instance);
   if (status != OK) {
     return status;
   }

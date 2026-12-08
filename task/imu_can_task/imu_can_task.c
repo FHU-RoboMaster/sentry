@@ -26,5 +26,6 @@ void imu_can_task(void* argument) {
   /* 设备已由 can_device 模块注册；任务只绑定自己的通知句柄并消费数据。 */
   imu->thread_alert = xTaskGetCurrentTaskHandle();
   LOG_INFO("IMUCAN任务", "CAN IMU 已就绪，进入数据更新循环");
-  for (;;) imu_can_update(imu, 2u);
+  /* 等待超时放宽至 10 ms，兼容 IMU 2~3 ms 发送周期，有帧到达仍立即由 ISR 唤醒。 */
+  for (;;) imu_can_update(imu, 10u);
 }

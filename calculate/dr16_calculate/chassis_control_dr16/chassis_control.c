@@ -183,7 +183,7 @@ void chassis_speed_pid_init(void) {
                                 12000.0f);
   chassis_speed_pid_init_single(&pid_speed[CHASSIS_MOTOR_RL], 8.0f, 0.0f, 0.0f,
                                 12000.0f);
-  chassis_speed_pid_init_single(&pid_speed[CHASSIS_MOTOR_RR], 14.0f, 2.0f, 0.0f,
+  chassis_speed_pid_init_single(&pid_speed[CHASSIS_MOTOR_RR], 8.0f, 0.0f, 0.0f,
                                 12000.0f);
 
   for (uint8_t i = 0; i < 4; ++i) {
@@ -225,17 +225,13 @@ static void chassis_control(void) {
   }
   ASSERT(dr16 != NULL);
   const cmd_rc_t *command = &dr16->dr16_cmd;
-  if (!isfinite(command->ch.l.x) || !isfinite(command->ch.l.y) ||
-      !isfinite(command->ch.r.x)) {
-    LOG_FATAL(
-        "底盘计算",
-        "正常模式遥控输入非法 err=%d lx_finite=%u ly_finite=%u rx_finite=%u",
-        (int)ARG_ERR, (unsigned)isfinite(command->ch.l.x),
-        (unsigned)isfinite(command->ch.l.y),
-        (unsigned)isfinite(command->ch.r.x));
+  if (!isfinite(command->ch.l.x) || !isfinite(command->ch.l.y)) {
+    LOG_FATAL("底盘计算",
+              "正常模式遥控输入非法 err=%d lx_finite=%u ly_finite=%u",
+              (int)ARG_ERR, (unsigned)isfinite(command->ch.l.x),
+              (unsigned)isfinite(command->ch.l.y));
   }
-  ASSERT(isfinite(command->ch.l.x) && isfinite(command->ch.l.y) &&
-         isfinite(command->ch.r.x));
+  ASSERT(isfinite(command->ch.l.x) && isfinite(command->ch.l.y));
 
   chassis_dynamics_feedforward(torque_ff_current);
   /*
@@ -251,7 +247,7 @@ static void chassis_control(void) {
    */
   chassis_control_state_.command.vx = -command->ch.l.y * 3000.0f; // +X：前
   chassis_control_state_.command.vy = -command->ch.l.x * 3000.0f; // +Y：左
-  chassis_control_state_.command.wz = command->ch.r.x * 3000.0f;  // +wz：顺时针
+  chassis_control_state_.command.wz = 0.0f; // 右摇杆专用于云台，后续由底盘跟随接管 wz
 
   /*
    * 麦克纳姆轮逆运动学：
